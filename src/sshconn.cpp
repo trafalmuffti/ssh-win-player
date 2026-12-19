@@ -68,6 +68,7 @@ static std::wstring QuoteArg(const std::wstring& a) {
 //                        type d / directory / Directory = folder)
 //   S \n path         -> OK <size>                                  | ERR
 //   R \n off len \n p -> OK <n> \n <n raw bytes>                    | ERR
+//   E \n paths... \n //END// -> one line of missing-file bits (Unix only)
 //   X \n path \n lines... \n //END//  -> OK | ERR   (write text file, atomic)
 // "//END//" can never be a file name because names cannot contain '/'.
 static const char* kRemoteScript =
@@ -99,6 +100,12 @@ static const char* kRemoteScript =
     " if [ $n -gt 0 ]; then if [ \"$RD\" = dd ]; then dd if=\"$p\" bs=65536 skip=$((o/65536)) count=$(((n+65535)/65536)) 2>/dev/null </dev/null;"
     " else tail -c +$((o+1)) \"$p\" 2>/dev/null </dev/null | head -c \"$n\"; fi; fi;"
     " else echo ERR; fi;;\n"
+    // Test locally on the server. An inaccessible path also fails -e, so
+    // require an explicit ENOENT diagnostic (LC_ALL=C). Keep uncertain cases.
+    "E) bits=''; while IFS= read -r p; do [ \"$p\" = '//END//' ] && break;"
+    " b=0; if [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; then"
+    " case $(ls -d \"$p\" 2>&1 >/dev/null) in *': No such file or directory') b=1;; esac; fi;"
+    " bits=$bits$b; done; printf '%s\\n' \"$bits\";;\n"
     // X: write a small text file atomically (temp file + mv).  The content
     // arrives as lines up to a "//END//" line, so no dd / byte counts needed.
     "X) IFS= read -r p; t=\"$p.swp-tmp\"; if ( : > \"$t\" ) 2>/dev/null; then w=1; else w=0; t=/dev/null; fi;"
@@ -650,6 +657,27 @@ bool SshConn::readTextFile(const std::string& path, std::string& out, bool& exis
             if (n < chunk) break;
         }
         exists = true;
+        return 1;
+    }, err);
+}
+
+bool SshConn::checkMissing(const std::vector<std::string>& paths, std::string& missing, std::string& err) {
+    std::string request = "E\n";
+    for (const auto& p : paths) {
+        if (!ValidPath(p) || p.front() != '/' || p == "//END//" || p.find('\0') != std::string::npos) {
+            err = "Invalid resume path";
+            return false;
+        }
+        request += p + "\n";
+    }
+    request += "//END//\n";
+    return withRetry([&]() -> int {
+        if (activeBackend_ != kBackendSh) { err = "Unix shell required"; return 0; }
+        if (!writeAll(request) || !readLine(missing)) return -1;
+        if (missing.size() != paths.size() || missing.find_first_not_of("01") != std::string::npos) {
+            err = "Invalid file check response";
+            return 0;
+        }
         return 1;
     }, err);
 }

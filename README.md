@@ -66,6 +66,11 @@ is saved when you stop, pause, switch files, disconnect or close the app, and ev
 playing. Videos played to the end (or stopped in the first 5 seconds) are removed from the list.
 Saves are merged with the file on the server, so several devices can be used at the same time.
 
+The first time you play a video without a saved entry during a connection, there is a
+1 in 8 chance of a background cleanup after initial buffering. It checks the whole positions
+file and removes entries for missing files. For videos inside archives, it checks whether
+the archive still exists. Seeking and rebuffering do not trigger another draw.
+
 - **Shift**+double-click (or Shift+Enter) starts a video from the beginning instead.
 - Windows servers do not get this file (positions are not shared there).
 - To turn it off, add `resume=0` under `[main]` in `settings.ini`.

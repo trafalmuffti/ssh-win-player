@@ -1,6 +1,6 @@
 // Native unit test for the shared resume-position file (src/resume_xml.h).
 //   g++ -std=c++17 -I src tests/resume_test.cpp -o resume_test && ./resume_test
-#include "resume_xml.h"
+#include "resume_cleanup.h"
 
 #include <cmath>
 #include <cstdio>
@@ -119,6 +119,66 @@ int main() {
     Map am;
     ApplyResumeChange(am, "/x.mkv", 10, 100, 2, kResumeTrackOff, false, 50);
     CHECK(am["/x.mkv"].sid == 2 && am["/x.mkv"].aid == kResumeTrackOff);
+
+    // 10. No draw before playback and buffering, on seeks, or on repeat opens.
+    for (int draw = 0; draw < 8; ++draw) {
+        ResumeCleanupGate gate;
+        int rolls = 0;
+        auto roll = [&] { ++rolls; return draw; };
+        CHECK(!gate.ready("/new", false, true, false, roll));
+        gate.started = true;
+        CHECK(!gate.ready("/new", true, true, false, roll));
+        CHECK(rolls == 0);
+        CHECK(gate.ready("/new", false, true, false, roll) == (draw == 0));
+        gate.started = true;
+        CHECK(!gate.ready("/new", false, true, false, roll));
+        gate.started = true;
+        CHECK(!gate.ready("/saved", false, true, true, roll));
+        gate.started = true;
+        CHECK(!gate.ready("/audio", false, false, false, roll));
+        CHECK(rolls == 1);
+    }
+
+    // 11. Check the complete server snapshot, preserving tracks and archive entries.
+    struct Server {
+        std::string xml, bits, written;
+        bool changed = false;
+        bool readTextFile(const std::string&, std::string& result, bool& exists, std::string&) {
+            exists = true;
+            result = xml;
+            return true;
+        }
+        bool checkMissing(const std::vector<std::string>& paths, std::string& result, std::string&) {
+            CHECK(paths == std::vector<std::string>({"/a.zip", "/gone", "/movie.mkv"}));
+            if (changed) xml += "\n";
+            result = bits;
+            return !bits.empty();
+        }
+        bool writeTextFile(const std::string&, const std::string& data, std::string&) {
+            written = data;
+            return true;
+        }
+    } server;
+    Map snapshot{{"/a.zip|/1", te}, {"/a.zip|/2", te}, {"/gone", te}, {"/movie.mkv", te}};
+    server.xml = BuildResumeXml(snapshot);
+    std::string err;
+    auto clean = [&](std::string path = "/new") {
+        return CleanResumeFile(server, "/positions", path, [] { return false; }, err);
+    };
+    CHECK(clean() == 0 && server.written.empty());  // failed check
+    server.bits = "000";
+    CHECK(clean() == 0 && server.written.empty());
+    server.bits = "010";
+    CHECK(clean("/movie.mkv") == 0 && server.written.empty());
+    server.changed = true;
+    CHECK(clean() == 0 && server.written.empty());
+    server.changed = false;
+    CHECK(clean() == 1);
+    Map kept;
+    ParseResumeXml(server.written, kept);
+    CHECK(kept.size() == 3 && !kept.count("/gone") && kept.at("/movie.mkv").sid == 3);
+    server.bits = "100";
+    CHECK(clean() == 2);
 
     std::printf(g_fail ? "%d check(s) FAILED\n" : "all resume tests passed\n", g_fail);
     return g_fail ? 1 : 0;

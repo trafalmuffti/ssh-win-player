@@ -64,6 +64,8 @@ public:
     // exists = false (and returns true) when the file does not exist.
     bool readTextFile(const std::string& path, std::string& out, bool& exists, std::string& err);
     bool writeTextFile(const std::string& path, const std::string& content, std::string& err);
+    // Unix only. One bit per path, 1 only for a confirmed missing file.
+    bool checkMissing(const std::vector<std::string>& paths, std::string& missing, std::string& err);
     // Windows servers (Git Bash / MSYS2 / Cygwin shells): %USERPROFILE% as a
     // POSIX path via cygpath.  found = false when not available.
     bool windowsProfile(std::string& path, bool& found, std::string& err);

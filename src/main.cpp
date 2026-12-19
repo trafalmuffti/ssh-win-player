@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <random>
 #include <set>
 #include <cmath>
 #include <cstdio>
@@ -32,7 +33,7 @@
 
 #include "mpv_dyn.h"
 #include "sshconn.h"
-#include "resume_xml.h"
+#include "resume_cleanup.h"
 
 MpvApi g_mpv;
 
@@ -1018,7 +1019,11 @@ static double g_resumeCurPos = 0, g_resumeCurDur = 0, g_resumeLastSaved = -1;
 static int g_resumeCurSid = kResumeTrackUnset, g_resumeCurAid = kResumeTrackUnset;  // current file's tracks
 static double g_resumeLoadingStart = 0;  // position the file being opened starts at
 
+static ResumeCleanupGate g_cleanupGate;
+static std::atomic<unsigned> g_resumeSession{1};
+
 struct ResumeJob {
+    unsigned cleanupSession = 0;  // zero for ordinary saves
     std::string file, path;
     double pos = 0, duration = 0;
     int sid = kResumeTrackUnset, aid = kResumeTrackUnset;
@@ -1069,7 +1074,16 @@ static void ResumeWorker() {
             g_resumeQueue.pop_front();
             g_resumeBusy = true;
         }
-        bool ok = ProcessResumeJob(j);
+        bool ok = true;
+        if (j.cleanupSession) {
+            std::string err;
+            size_t removed = CleanResumeFile(g_browseConn, j.file, j.path,
+                [&] { return j.cleanupSession != g_resumeSession.load(); }, err);
+            if (!err.empty()) AppLog("resume: cleanup skipped: " + err);
+            if (removed) AppLog("resume: removed " + std::to_string(removed) + " missing entries");
+        } else {
+            ok = ProcessResumeJob(j);
+        }
         {
             std::lock_guard<std::mutex> lk(g_resumeQMtx);
             g_resumeBusy = false;
@@ -1117,7 +1131,7 @@ static void QueueResume(const std::string& path, double pos, double dur, int sid
         std::lock_guard<std::mutex> lk(g_resumeQMtx);
         // Only the latest save of a file matters.
         g_resumeQueue.erase(std::remove_if(g_resumeQueue.begin(), g_resumeQueue.end(),
-                                           [&](const ResumeJob& q) { return q.path == path; }),
+                                           [&](const ResumeJob& q) { return !q.cleanupSession && q.path == path; }),
                             g_resumeQueue.end());
         g_resumeQueue.push_back(j);
     }
@@ -1207,6 +1221,30 @@ static void ResumeSaveCurrent(bool finished) {
     g_resumeLastSaved = pos;
 }
 
+static void MaybeQueueCleanup() {
+    if (!g_resumeEnabled || g_resumeCurPath.empty() || !g_cleanupGate.started || g_buffering ||
+        MpvString("paused-for-cache") != "no") return;
+    bool saved;
+    {
+        std::lock_guard<std::mutex> lk(g_resumeMtx);
+        auto it = g_resumeCache.find(g_resumeCurPath);
+        saved = it != g_resumeCache.end() && !it->second.removed;
+    }
+    if (!g_cleanupGate.ready(g_resumeCurPath, g_buffering, !MpvString("video-format").empty(), saved, [] {
+            static std::mt19937 rng(std::random_device{}());
+            return std::uniform_int_distribution<int>(0, 7)(rng);
+        })) return;
+    ResumeJob j;
+    j.cleanupSession = g_resumeSession.load();
+    j.file = g_resumeFile;
+    j.path = g_resumeCurPath;
+    {
+        std::lock_guard<std::mutex> lk(g_resumeQMtx);
+        g_resumeQueue.push_back(j);
+    }
+    g_resumeQCv.notify_all();
+}
+
 static void HandleMpvEvents() {
     while (g_mpvh) {
         mpv_event* ev = g_mpv.wait_event(g_mpvh, 0);
@@ -1283,6 +1321,7 @@ static void HandleMpvEvents() {
         }
         case MPV_EVENT_FILE_LOADED: {
             AppLog("file loaded");
+            g_cleanupGate.started = false;
             g_resumeCurPath = g_resumeLoadingPath;  // remote file whose position is tracked
             g_resumeLoadingPath.clear();
             // Until mpv reports a time, the file is at its start position: stopping
@@ -1356,6 +1395,7 @@ static void HandleMpvEvents() {
             break;
         case MPV_EVENT_PLAYBACK_RESTART:
             AppLog("playback restart");
+            g_cleanupGate.started = !g_resumeCurPath.empty();
             break;
         case MPV_EVENT_COMMAND_REPLY: {
             auto it = g_pendingCmds.find(ev->reply_userdata);
@@ -1388,6 +1428,7 @@ static void HandleMpvEvents() {
             break;
         }
     }
+    MaybeQueueCleanup();
     UpdateUiFromState();
 }
 
@@ -1944,6 +1985,8 @@ static void NavigateTyped() {
 // waitForSaves = false when the connection is already broken: the current
 // position is still queued, fails, and is written after reconnecting.
 static void Disconnect(bool waitForSaves = true) {
+    ++g_resumeSession;
+    g_cleanupGate = {};
     // Write the current position before the connection goes away.
     ResumeSaveCurrent(false);
     g_resumeCurPath.clear();
